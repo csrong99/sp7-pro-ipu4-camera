@@ -20,7 +20,7 @@ on the community driver [paicheck/surfacepro7-camera-ir](https://github.com/paic
 | Rear | OV8865 | Works, 3264x1836 sensor mode. Fixed focus |
 | Infrared | OV7251 | **Does not work** (CSI-2 D-PHY sync errors); kept from loading |
 
-Tested on 2026-12-15 with Ubuntu, kernel `7.3.6-1-surface` ([linux-surface](https://github.com/linux-surface/linux-surface)),
+Tested on 2026-12-16 with Ubuntu, kernel `7.3.6-1-surface` ([linux-surface](https://github.com/linux-surface/linux-surface)),
 libcamera 0.7.0, PipeWire 1.6.2 and Secure Boot on.
 
 | App | State |
@@ -30,8 +30,9 @@ libcamera 0.7.0, PipeWire 1.6.2 and Secure Boot on.
 | Firefox 162 (snap) | Reaches the system permission prompt with [a setting](#browsers); video not confirmed |
 | Apps that only read `/dev/video*` | Do not work; they would need a v4l2loopback bridge |
 
-Patch 0004 was revised after the last hardware test, because the first version caused kernel warnings. The
-revision compiles but has not been run on hardware yet.
+**Known problem:** a camera start occasionally stalls on a corrupt first frame (the front camera, 2 of 7 starts in
+one test run and none in later ones). The cause is unknown. Patch 0006 restarts the stream, so the video should appear
+about 2 seconds late instead. This passes with simulated stalls; a real one has not happened since the patch.
 
 ## Install
 
@@ -119,9 +120,10 @@ sudo reboot
 |---|---|
 | 0001 | Binned (small) sensor modes give CSI-2 errors and no frames, so they are hidden. `allow_binned=1` brings them back |
 | 0002 | After one failed start, the firmware stayed stuck until reboot while PipeWire held the devices open. It is now reset at the next start |
-| 0003 | The camera worked once, then was "in use". The driver started with a single buffer; if the first frame was corrupt, it could not recover. It now waits for 3 buffers |
+| 0003 | The camera worked once, then was "in use". The driver started with a single buffer; a corrupt first frame usually stalled it. It now waits for 3 buffers, which makes this much rarer |
 | 0004 | Opening one camera while the other was running broke the running one and crashed PipeWire. The second open is now refused as busy |
 | 0005 | Mirrors the front camera and reports the matching colour pattern (GBRG instead of BGGR) |
+| 0006 | A start could still stall on a corrupt first frame, hang for 20 s and crash PipeWire. The driver now restarts the whole stream after about 1.5 seconds, and no longer reports the failure in the way that makes libcamera abort |
 
 On the driver before patch 0003, starts with 1, 2 and 4 queued buffers succeeded 0 of 4, 2 of 4 and 20 of 20 times.
 
@@ -132,9 +134,10 @@ Close all camera apps first, and run these as your normal user:
 ```bash
 ./test-pipewire-cycles.sh 10   # open and close each camera 10 times
 ./test-camera-switch.sh        # open one camera while the other is running
+./test-start-recovery.sh       # fake stalled starts and check the recovery (asks for sudo)
 ```
 
-Both check the frames and end with `failures: 0` when all is well. They delete the frames afterwards.
+They check the frames and end with `failures: 0` when all is well. The frames are deleted afterwards.
 
 ## Troubleshooting
 

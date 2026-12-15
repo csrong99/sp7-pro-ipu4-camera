@@ -1,0 +1,265 @@
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c
+index 500208d..f006d42 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c
+@@ -663,9 +663,44 @@ static int stream_capture_refeed(struct ipu_isys_pipeline *ip)
+  * caller rolls the stream back and returns its buffers before reporting
+  * STREAMON failure.
+  */
++/*
++ * Surface Pro 7: a start whose first frame hits a CSI FIFO overflow can leave
++ * the receiver/firmware stream stuck. Bouncing only the sensor then never
++ * helps (observed: recovery on the 1st bounce or not at all in 30), while a
++ * new start after a firmware context rebuild does. So bounce briefly, then
++ * restart the whole stream.
++ */
++static unsigned int start_bounces = 1;
++module_param(start_bounces, uint, 0644);
++MODULE_PARM_DESC(start_bounces,
++		 "Sensor bounces before the whole stream is restarted (default: 1)");
++
++static unsigned int start_restarts = 4;
++module_param(start_restarts, uint, 0644);
++MODULE_PARM_DESC(start_restarts,
++		 "Full stream restarts before a stream start fails (default: 4)");
++
++static unsigned int debug_stall_starts;
++module_param(debug_stall_starts, uint, 0644);
++MODULE_PARM_DESC(debug_stall_starts,
++		 "Testing: treat the next N stream starts as stalled (default: 0)");
++
++/*
++ * Set while a start is treated as stalled for testing: every frame then counts
++ * as corrupt, so the same code runs as for a real stall.
++ */
++static bool fake_stall;
++
++static bool clean_frame_seen(struct ipu_isys_pipeline *ip, unsigned int before)
++{
++	return !READ_ONCE(fake_stall) && atomic_read(&ip->frames_done) != before;
++}
++
++/* On failure verify_active stays set; stop_stalled_start() clears it. */
+ static int verify_stream_start(struct ipu_isys_pipeline *ip,
+ 			       unsigned int frames_done_before_start)
+ {
++	unsigned int bounces = READ_ONCE(start_bounces);
+ 	struct ipu_isys_video *pipe_av =
+ 	    container_of(ip, struct ipu_isys_video, ip);
+ 	struct device *dev = &pipe_av->isys->adev->dev;
+@@ -677,7 +712,11 @@ static int verify_stream_start(struct ipu_isys_pipeline *ip,
+ 
+ 	if (!ip->csi2 || !ip->external || ip->interlaced)
+ 		return 0;
+-	if (atomic_read(&ip->frames_done) != frames_done_before_start)
++	if (debug_stall_starts) {
++		debug_stall_starts--;
++		WRITE_ONCE(fake_stall, true);
++	}
++	if (clean_frame_seen(ip, frames_done_before_start))
+ 		return 0;
+ 
+ 	esd = media_entity_to_v4l2_subdev(ip->external->entity);
+@@ -685,30 +724,27 @@ static int verify_stream_start(struct ipu_isys_pipeline *ip,
+ 	atomic_set(&ip->verify_active, 1);
+ 
+ 	/*
+-	 * Lock probability per attempt varies session to session (observed
+-	 * ~20-70%); 30 retries keeps the miss-all chance negligible even on
+-	 * bad days, and costs nothing when the lock comes early (the loop
+-	 * exits on the first error-free frame). Observe the final attempt too;
+-	 * exhausting the retry budget is a stream-start failure.
++	 * The loop exits on the first error-free frame. Observe the final
++	 * attempt too; exhausting the budget makes the caller restart the
++	 * whole stream.
+ 	 */
+ 	rval = -ETIMEDOUT;
+-	for (retry = 0; retry <= 30; retry++) {
+-		if (atomic_read(&ip->frames_done) != frames_done_before_start) {
++	for (retry = 0; retry <= bounces; retry++) {
++		if (clean_frame_seen(ip, frames_done_before_start)) {
+ 			rval = 0;
+ 			break;
+ 		}
+ 		for (tick = 0; tick < 12; tick++) {
+ 			msleep(50);
+-			if (atomic_read(&ip->frames_done) !=
+-			    frames_done_before_start)
++			if (clean_frame_seen(ip, frames_done_before_start))
+ 				break;
+ 		}
+-		if (atomic_read(&ip->frames_done) != frames_done_before_start) {
++		if (clean_frame_seen(ip, frames_done_before_start)) {
+ 			rval = 0;
+ 			break;
+ 		}
+-		if (retry == 30) {
+-			dev_err(dev,
++		if (retry == bounces) {
++			dev_warn(dev,
+ 				"no clean frames from %s after %u sensor attempts\n",
+ 				ip->external->entity->name, retry + 1);
+ 			break;
+@@ -755,17 +791,55 @@ static int verify_stream_start(struct ipu_isys_pipeline *ip,
+ 		rval = -ETIMEDOUT;
+ 	}
+ 
++	if (rval)
++		return rval;
++
+ 	/*
+ 	 * Stop parking first, then hand back any buffer parked since
+ 	 * the last refeed, so nothing is left stranded on incoming.
+ 	 */
+ 	atomic_set(&ip->verify_active, 0);
+-	if (!rval)
+-		rval = stream_capture_refeed(ip);
+-	else
+-		stream_capture_refeed(ip);
++	return stream_capture_refeed(ip);
++}
+ 
+-	return rval;
++/* Take buffers back from a stopped stream, oldest first, for a new start. */
++static void requeue_active_buffers(struct ipu_isys_pipeline *ip)
++{
++	struct ipu_isys_queue *aq;
++	unsigned long flags;
++
++	list_for_each_entry(aq, &ip->queues, node) {
++		spin_lock_irqsave(&aq->lock, flags);
++		list_splice_tail_init(&aq->active, &aq->incoming);
++		spin_unlock_irqrestore(&aq->lock, flags);
++	}
++}
++
++/*
++ * Stop a stream that started but never delivered a clean frame. All buffers
++ * go back to the incoming queues, and the firmware context is rebuilt (power
++ * cycle) before the next start, so the old stream cannot write to them then.
++ */
++static void stop_stalled_start(struct ipu_isys_pipeline *ip)
++{
++	struct ipu_isys_video *pipe_av =
++	    container_of(ip, struct ipu_isys_video, ip);
++	struct ipu_isys *isys = pipe_av->isys;
++	int rval;
++
++	mutex_lock(&isys->stream_mutex);
++	rval = ipu_isys_video_set_streaming(pipe_av, 0, NULL);
++	if (rval)
++		dev_dbg(&isys->adev->dev, "stopping stalled stream: %d\n", rval);
++	mutex_lock(&isys->mutex);
++	isys->reset_needed = true;
++	mutex_unlock(&isys->mutex);
++	mutex_unlock(&isys->stream_mutex);
++
++	ip->streaming = 0;
++	requeue_active_buffers(ip);
++	atomic_set(&ip->verify_active, 0);
++	WRITE_ONCE(fake_stall, false);
+ }
+ 
+ static int ipu_isys_stream_start(struct ipu_isys_pipeline *ip,
+@@ -776,12 +850,16 @@ static int ipu_isys_stream_start(struct ipu_isys_pipeline *ip,
+ 	struct media_device *mdev = &pipe_av->isys->media_dev;
+ 	struct ipu_isys_buffer_list __bl;
+ 	struct ipu_isys_request *ireq = NULL;
+-	unsigned int frames_done_before_start = atomic_read(&ip->frames_done);
++	unsigned int frames_done_before_start;
++	unsigned int restarts = 0;
+ 	bool stream_started = false;
+ 	enum vb2_buffer_state buffer_state = error ? VB2_BUF_STATE_ERROR :
+ 		VB2_BUF_STATE_QUEUED;
+ 	int rval;
+ 
++restart:
++	frames_done_before_start = atomic_read(&ip->frames_done);
++
+ 	mutex_lock(&pipe_av->isys->stream_mutex);
+ 	/* Remember the request start_stream_firmware may dequeue on failure. */
+ 	ireq = ipu_isys_find_queued_request(ip, false);
+@@ -896,10 +974,24 @@ static int ipu_isys_stream_start(struct ipu_isys_pipeline *ip,
+ 	 * result in observable frames); see the function's comment.
+ 	 */
+ 	rval = verify_stream_start(ip, frames_done_before_start);
+-	if (rval)
+-		goto out_requeue;
++	if (!rval)
++		return 0;
+ 
+-	return 0;
++	if (atomic_read(&ip->verify_active)) {
++		stop_stalled_start(ip);
++		stream_started = false;
++		if (restarts < READ_ONCE(start_restarts) &&
++		    list_empty(&pipe_av->isys->requests) &&
++		    !buffer_list_get(ip, bl)) {
++			restarts++;
++			dev_warn(&pipe_av->isys->adev->dev,
++				 "stream start stalled; full restart %u\n",
++				 restarts);
++			goto restart;
++		}
++		dev_err(&pipe_av->isys->adev->dev,
++			"no clean frames after %u full restarts\n", restarts);
++	}
+ 
+ out_requeue:
+ 	if (stream_started) {
+@@ -933,6 +1025,9 @@ out_requeue:
+ 					    IPU_ISYS_BUFFER_LIST_FL_SET_STATE :
+ 					    0),
+ 					   buffer_state);
++	/* start_streaming() returns or keeps what is on the incoming queues. */
++	if (!error)
++		requeue_active_buffers(ip);
+ 	flush_firmware_streamon_fail(ip, buffer_state);
+ 
+ 	return rval;
+@@ -1310,6 +1405,20 @@ static int start_streaming(struct vb2_queue *q, unsigned int count)
+ 	}
+ 
+ 	rval = ipu_isys_stream_start(ip, bl, false);
++	if (rval && q->streaming) {
++		/*
++		 * vb2 sets ->streaming after a successful STREAMON, so this
++		 * start was triggered by QBUF (libcamera calls STREAMON first).
++		 * libcamera leaks its buffer cache entry when QBUF fails and
++		 * later aborts in streamOff(), killing PipeWire. Keep the
++		 * buffers, as for a postponed start: the next QBUF tries
++		 * again and STREAMOFF cleans up.
++		 */
++		dev_err(&av->isys->adev->dev,
++			"stream start failed (%d); waiting for another buffer\n",
++			rval);
++		goto out;
++	}
+ 	if (rval)
+ 		goto out_stream_start;
+ 
+@@ -1554,7 +1663,8 @@ void ipu_isys_queue_buf_ready(struct ipu_isys_pipeline *ip,
+ 		}
+ 
+ 		if (info->error_info.error ==
+-		    IPU_FW_ISYS_ERROR_HW_REPORTED_STR2MMIO) {
++		    IPU_FW_ISYS_ERROR_HW_REPORTED_STR2MMIO ||
++		    (READ_ONCE(fake_stall) && atomic_read(&ip->verify_active))) {
+ 			ipu_isys_log_source6_csi_header(ip,
+ 						       ipu_isys_queue_to_video(aq), vb,
+ 						       info);
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c
+index 5ad72d7..20144e4 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c
+@@ -2039,7 +2039,10 @@ stop_streaming_firmware(struct ipu_isys_video *av)
+ 		return IPU_ISYS_STOP_STREAMING_FAILED;
+ 	}
+ 
++	/* A stalled start (verify_active) rarely answers; don't wait 2 s. */
+ 	tout = wait_for_completion_timeout(&ip->stream_stop_completion,
++					   atomic_read(&ip->verify_active) ?
++					   msecs_to_jiffies(300) :
+ 					   IPU_LIB_CALL_TIMEOUT_JIFFIES);
+ 	if (!tout) {
+ 		dev_err(dev,
