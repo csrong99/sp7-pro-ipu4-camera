@@ -1,0 +1,48 @@
+#!/bin/sh
+# Load the Surface Pro 7 IPU4P camera stack (run by sp7-camera.service).
+set -eu
+IPU=0000:00:05.0
+DEV=/sys/bus/pci/devices/$IPU
+log() { echo "sp7-camera: $*"; }
+
+[ -e "$DEV" ] || { log "no IPU at $IPU, nothing to do"; exit 0; }
+[ -s /lib/firmware/ipu4p_cpd.bin ] || { log "missing /lib/firmware/ipu4p_cpd.bin"; exit 1; }
+
+# 1. IOMMU identity mode for the IPU's group, only while no driver is bound.
+grp=/sys/kernel/iommu_groups/$(basename "$(readlink -f "$DEV/iommu_group")")
+if [ -e "$DEV/driver" ]; then
+	log "IPU already bound to $(basename "$(readlink -f "$DEV/driver")"), IOMMU type $(cat "$grp/type")"
+elif [ "$(ls "$grp/devices" | wc -l)" -ne 1 ]; then
+	log "IOMMU group $grp is shared; not changing it"
+elif [ "$(cat "$grp/type")" != identity ]; then
+	echo identity > "$grp/type"
+	log "IOMMU group $(basename "$grp") -> identity"
+fi
+
+# 2. The sensors must be the DKMS builds, not the in-kernel drivers. Swap
+#    any in-kernel copy that got loaded first (e.g. from the initramfs).
+for m in ov5693 ov8865; do
+	[ -d "/sys/module/$m" ] || continue
+	want=$(modinfo -F srcversion "$m" 2>/dev/null || true)
+	have=$(cat "/sys/module/$m/srcversion" 2>/dev/null || true)
+	if [ -n "$want" ] && [ "$want" != "$have" ]; then
+		log "replacing in-kernel $m"
+		modprobe -r "$m" || true
+	fi
+done
+modprobe -a ov5693 ov8865	# ov7251 (IR) is disabled in modprobe.d
+
+# 3. IPU core; softdeps pull in ipu-bridge, the CSS libraries, ISYS, PSYS.
+modprobe intel_ipu4
+modprobe surfacepro7_acpi
+
+for i in $(seq 1 20); do
+	[ -e /dev/media0 ] && break
+	sleep 1
+done
+if [ -e /dev/media0 ]; then
+	log "ready: /dev/media0"
+else
+	log "no /dev/media0 after 20 s; see: journalctl -k | grep -i ipu"
+	exit 1
+fi

@@ -1,0 +1,41 @@
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys.c
+index e69e252..c248209 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys.c
+@@ -547,8 +547,35 @@ fail:
+ 	return rval;
+ }
+ 
++/*
++ * Surface Pro 7: both cameras share the CSI2 BE SOC entity, and its links are
++ * DYNAMIC, so configuring one camera while the other streams (switching cameras
++ * in a browser) used to cut the running pipeline's links. It then could not be
++ * stopped (-ENOLINK), every later start failed with -EALREADY, and libcamera
++ * aborted inside PipeWire. Refuse such changes instead.
++ *
++ * Do it here, before v4l2_pipeline_link_notify(): a link_setup() failure comes
++ * too late, the core still sends POST_LINK_CH and a refused "disable" would
++ * drop the entities' use counts below zero. pads[0].pipe is this driver's
++ * in-use marker (media_pipeline_walk_by_vc); graph_mutex is held.
++ */
++static int isys_link_notify(struct media_link *link, u32 flags,
++			    unsigned int notification)
++{
++	struct ipu_isys *isys = container_of(link->graph_obj.mdev,
++					     struct ipu_isys, media_dev);
++	struct media_entity *be_soc = &isys->csi2_be_soc.asd.sd.entity;
++
++	if (notification == MEDIA_DEV_NOTIFY_PRE_LINK_CH &&
++	    (link->source->entity == be_soc || link->sink->entity == be_soc) &&
++	    be_soc->pads[0].pipe)
++		return -EBUSY;
++
++	return v4l2_pipeline_link_notify(link, flags, notification);
++}
++
+ static struct media_device_ops isys_mdev_ops = {
+-	.link_notify = v4l2_pipeline_link_notify,
++	.link_notify = isys_link_notify,
+ 	.req_alloc = ipu_isys_req_alloc,
+ 	.req_free = ipu_isys_req_free,
+ 	.req_queue = ipu_isys_req_queue,

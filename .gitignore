@@ -1,0 +1,14 @@
+# Third-party driver source, cloned separately (see README)
+/driver/
+# Local logs and captured photos: they contain host details and surroundings
+*.log
+/results/
+*.raw
+*.png
+# Never publish signing keys, signed modules or Microsoft's firmware
+*.priv
+*.der
+*.pem
+*.key
+*.ko
+*.bin

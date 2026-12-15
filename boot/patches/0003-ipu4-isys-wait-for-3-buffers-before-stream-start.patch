@@ -1,0 +1,47 @@
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c
+index 86fbee2..500208d 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-queue.c
+@@ -23,6 +23,17 @@ static bool wall_clock_ts_on;
+ module_param(wall_clock_ts_on, bool, 0660);
+ MODULE_PARM_DESC(wall_clock_ts_on, "Timestamp based on REALTIME clock");
+ 
++/*
++ * Surface Pro 7: do not start the sensor until the firmware can be given this
++ * many buffers. libcamera calls STREAMON first and queues buffers afterwards;
++ * the stream used to start on the first one, and QBUF then blocked in
++ * verify_stream_start() so no more could arrive. The first frame after a
++ * sensor power-up is often corrupt and uses up that only buffer, the CSI-2
++ * FIFO overflows with nothing draining it, and no sensor bounce recovers it.
++ * libcamera's simple pipeline queues at least 3.
++ */
++#define IPU_ISYS_MIN_QUEUED_BUFFERS	3
++
+ static int queue_setup(struct vb2_queue *q,
+ 		       unsigned int *num_buffers, unsigned int *num_planes,
+ 		       unsigned int sizes[],
+@@ -1018,7 +1029,15 @@ static void __buf_queue(struct vb2_buffer *vb, bool force)
+ 	if (ib->req)
+ 		return;
+ 
+-	if (!pipe_av || !vb->vb2_queue->streaming) {
++	/*
++	 * With min_queued_buffers set, vb2 hands over the queued buffers just
++	 * before start_streaming(), possibly with ->streaming already true but
++	 * no pipeline set up yet (pipe_av is then a bogus pointer, not NULL).
++	 * start_streaming() picks these buffers up from the incoming list.
++	 */
++	if (!vb2_start_streaming_called(vb->vb2_queue) ||
++	    !vb->vb2_queue->streaming ||
++	    !media_entity_pipeline(&av->vdev.entity)) {
+ 		dev_dbg(&av->isys->adev->dev,
+ 			"not pipe_av set, adding to incoming\n");
+ 		return;
+@@ -1846,6 +1865,7 @@ int ipu_isys_queue_init(struct ipu_isys_queue *aq)
+ 	/* vb2 core now drops this lock while waiting (was wait_prepare/finish). */
+ 	aq->vbq.lock = &ipu_isys_queue_to_video(aq)->mutex;
+ 	aq->vbq.mem_ops = &vb2_dma_contig_memops;
++	aq->vbq.min_queued_buffers = IPU_ISYS_MIN_QUEUED_BUFFERS;
+ 	aq->vbq.timestamp_flags = (wall_clock_ts_on) ?
+ 	    V4L2_BUF_FLAG_TIMESTAMP_UNKNOWN : V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+ 

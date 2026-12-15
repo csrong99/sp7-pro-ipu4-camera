@@ -1,0 +1,107 @@
+diff --git a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c
+index d9fda8e..5ad72d7 100644
+--- a/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c
++++ b/src/intel-ipu4/drivers/media/pci/intel/ipu-isys-video.c
+@@ -1012,6 +1012,91 @@ static void mark_stream_reset_needed(struct ipu_isys_video *av)
+ 	mutex_unlock(&av->isys->mutex);
+ }
+ 
++/*
++ * Surface Pro 7: firmware-context recovery while video nodes stay open.
++ *
++ * After a failed start or stop the driver sets reset_needed, but the reset
++ * only runs in video_open() once every video node has been closed. libcamera
++ * (PipeWire, WirePlumber) keeps the nodes open for its whole lifetime, so the
++ * ISYS stayed wedged ("can't open stream (-1)") until reboot. Instead, rebuild
++ * the firmware context at the next stream start when no stream is open:
++ * close (if possible), power cycle, re-authenticate, re-init.
++ */
++static unsigned int fw_recycle_on_start;
++module_param(fw_recycle_on_start, uint, 0644);
++MODULE_PARM_DESC(fw_recycle_on_start,
++		 "Rebuild ISYS FW context at stream start: 0=only after a failure (default), 1=always when no stream is open");
++
++static int isys_recycle_fw_context(struct ipu_isys *isys)
++{
++	struct ipu_device *isp = isys->adev->isp;
++	unsigned long flags;
++	unsigned int streams;
++	int retries = 3;
++	int rval;
++
++	spin_lock_irqsave(&isys->lock, flags);
++	streams = isys->stream_opened;
++	spin_unlock_irqrestore(&isys->lock, flags);
++
++	mutex_lock(&isys->mutex);
++	if (streams || !isys->video_opened ||
++	    (!isys->reset_needed && !fw_recycle_on_start)) {
++		mutex_unlock(&isys->mutex);
++		return 0;
++	}
++
++	dev_info(&isys->adev->dev,
++		 "rebuilding ISYS firmware context before stream start (reset_needed=%d video_opened=%u)\n",
++		 isys->reset_needed, isys->video_opened);
++
++	/* A context that already failed is not talked to again. */
++	if (!isys->reset_needed && ipu_fw_isys_close(isys))
++		dev_warn(&isys->adev->dev,
++			 "FW close before recycle failed; power cycling anyway\n");
++	isys->reset_needed = true;
++	mutex_unlock(&isys->mutex);
++
++	rval = ipu_isys_force_power_cycle(isys);
++	if (rval) {
++		dev_err(&isys->adev->dev, "ISYS recycle: power cycle failed: %d\n",
++			rval);
++		return rval;
++	}
++
++	do {
++		rval = ipu_buttress_authenticate(isp);
++		if (!rval)
++			break;
++		usleep_range(1000, 2000);
++	} while (retries-- > 0);
++	if (rval)
++		goto fail;
++
++	mutex_lock(&isys->mutex);
++	ipu_configure_spc(isp, &isys->pdata->ipdata->hw_variant,
++			  IPU_CPD_PKG_DIR_ISYS_SERVER_IDX,
++			  isys->pdata->base, isys->pkg_dir,
++			  isys->pkg_dir_dma_addr);
++	ipu_cleanup_fw_msg_bufs(isys);
++	if (isys->fwcom)
++		ipu_fw_isys_cleanup(isys);
++	rval = ipu_fw_isys_init(isys, num_stream_support);
++	mutex_unlock(&isys->mutex);
++	if (rval < 0)
++		goto fail;
++
++	dev_info(&isys->adev->dev, "ISYS firmware context rebuilt\n");
++	return 0;
++
++fail:
++	mutex_lock(&isys->mutex);
++	isys->reset_needed = true;
++	mutex_unlock(&isys->mutex);
++	dev_err(&isys->adev->dev, "ISYS recycle failed: %d\n", rval);
++	return rval;
++}
++
+ static int get_external_facing_format(struct ipu_isys_pipeline *ip,
+ 				      struct v4l2_subdev_format *format)
+ {
+@@ -2290,6 +2375,10 @@ int ipu_isys_video_set_streaming(struct ipu_isys_video *av,
+ 	esd = media_entity_to_v4l2_subdev(ip->external->entity);
+ 
+ 	if (state) {
++		rval = isys_recycle_fw_context(av->isys);
++		if (rval)
++			return rval;
++
+ 		rval = media_graph_walk_init(&ip->graph, mdev);
+ 		if (rval)
+ 			return rval;

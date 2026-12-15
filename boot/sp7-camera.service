@@ -1,0 +1,14 @@
+[Unit]
+Description=Surface Pro 7 IPU4P camera stack
+ConditionPathExists=/sys/bus/pci/devices/0000:00:05.0
+After=systemd-udev-trigger.service systemd-modules-load.service local-fs.target
+Wants=systemd-udev-trigger.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/sp7-camera-load
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

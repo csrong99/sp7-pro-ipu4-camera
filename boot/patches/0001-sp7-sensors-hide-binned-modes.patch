@@ -1,0 +1,81 @@
+diff --git a/src/ov5693.c b/src/ov5693.c
+index 4cc796b..30875f0 100644
+--- a/src/ov5693.c
++++ b/src/ov5693.c
+@@ -806,6 +806,14 @@ static int ov5693_get_fmt(struct v4l2_subdev *sd,
+ 	return 0;
+ }
+ 
++/*
++ * Surface Pro 7 (IPU4P): the 2x2-binned mode gives CSI-2 frame sync errors and
++ * can leave the link unusable until reboot. Offer the unbinned size only.
++ */
++static bool allow_binned;
++module_param(allow_binned, bool, 0444);
++MODULE_PARM_DESC(allow_binned, "Allow 2x binning (broken on Surface Pro 7 IPU4P)");
++
+ static int ov5693_set_fmt(struct v4l2_subdev *sd,
+ 			  struct v4l2_subdev_state *state,
+ 			  struct v4l2_subdev_format *format)
+@@ -837,6 +845,8 @@ static int ov5693_set_fmt(struct v4l2_subdev *sd,
+ 			 DIV_ROUND_CLOSEST(crop->width, width), 1, 2);
+ 	vratio = clamp_t(unsigned int,
+ 			 DIV_ROUND_CLOSEST(crop->height, height), 1, 2);
++	if (!allow_binned)
++		hratio = vratio = 1;
+ 
+ 	fmt = __ov5693_get_pad_format(ov5693, state, format->pad,
+ 				      format->which);
+@@ -1042,7 +1052,8 @@ static int ov5693_enum_frame_size(struct v4l2_subdev *sd,
+ 	struct ov5693_device *ov5693 = to_ov5693_sensor(sd);
+ 	struct v4l2_rect *__crop;
+ 
+-	if (fse->index > 1 || fse->code != MEDIA_BUS_FMT_SBGGR10_1X10)
++	if (fse->index > (allow_binned ? 1 : 0) ||
++	    fse->code != MEDIA_BUS_FMT_SBGGR10_1X10)
+ 		return -EINVAL;
+ 
+ 	__crop = __ov5693_get_pad_crop(ov5693, state, fse->pad, fse->which);
+diff --git a/src/ov8865.c b/src/ov8865.c
+index 8c9cd76..4c3b30e 100644
+--- a/src/ov8865.c
++++ b/src/ov8865.c
+@@ -1179,6 +1179,20 @@ static const struct ov8865_mode ov8865_modes[] = {
+ 	},
+ };
+ 
++/*
++ * Surface Pro 7 (IPU4P): the binned 1632x1224 and 800x600 modes give CSI-2
++ * FIFO overflows and no frames, and a failed start can wedge the receiver.
++ * Only expose the two full-width modes (indices 0 and 1) unless asked to.
++ */
++static bool allow_binned;
++module_param(allow_binned, bool, 0444);
++MODULE_PARM_DESC(allow_binned, "Expose binned modes (broken on Surface Pro 7 IPU4P)");
++
++static unsigned int ov8865_modes_count(void)
++{
++	return allow_binned ? ARRAY_SIZE(ov8865_modes) : 2;
++}
++
+ static const u32 ov8865_mbus_codes[] = {
+ 	MEDIA_BUS_FMT_SBGGR10_1X10,
+ };
+@@ -2720,7 +2734,7 @@ static int ov8865_set_fmt(struct v4l2_subdev *subdev,
+ 		mbus_code = ov8865_mbus_codes[0];
+ 
+ 	/* Find the mode with nearest dimensions. */
+-	mode = v4l2_find_nearest_size(ov8865_modes, ARRAY_SIZE(ov8865_modes),
++	mode = v4l2_find_nearest_size(ov8865_modes, ov8865_modes_count(),
+ 				      output_size_x, output_size_y,
+ 				      mbus_format->width, mbus_format->height);
+ 	if (!mode) {
+@@ -2764,7 +2778,7 @@ static int ov8865_enum_frame_size(struct v4l2_subdev *subdev,
+ {
+ 	const struct ov8865_mode *mode;
+ 
+-	if (size_enum->index >= ARRAY_SIZE(ov8865_modes))
++	if (size_enum->index >= ov8865_modes_count())
+ 		return -EINVAL;
+ 
+ 	mode = &ov8865_modes[size_enum->index];
